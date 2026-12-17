@@ -7,19 +7,22 @@ import requests
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
 
-TOP_N_BULK_BLOCK = 20     # Top 20 Bulk/Block deals by share quantity
-TOP_N_INSIDER = 15        # Top 15 Insider (PIT) deals by share quantity
+TOP_N_BULK_BLOCK = 20     # Top 20 Bulk/Block deals (>15k Cr MCap)
+TOP_N_INSIDER = 20        # Top 20 Insider deals (all market caps)
 
 # Build domains cleanly without inline URL auto-linking
 DOMAIN_NSE = ".".join(["www", "nseindia", "com"])
 DOMAIN_ARCHIVE = ".".join(["nsearchives", "nseindia", "com"])
 DOMAIN_NIFTY = ".".join(["www", "niftyindices", "com"])
+DOMAIN_BSE_API = ".".join(["api", "bseindia", "com"])
+DOMAIN_BSE_WEB = ".".join(["www", "bseindia", "com"])
 DOMAIN_TG = ".".join(["api", "telegram", "org"])
 
 NSE_HOME = f"https://{DOMAIN_NSE}"
 NSE_BULK_URL = f"https://{DOMAIN_ARCHIVE}/content/equities/bulk.csv"
 NSE_BLOCK_URL = f"https://{DOMAIN_ARCHIVE}/content/equities/block.csv"
 NSE_INSIDER_API = f"https://{DOMAIN_NSE}/api/corporates-pit"
+BSE_INSIDER_API = f"https://{DOMAIN_BSE_API}/BseIndiaAPI/api/InsiderTrading/w"
 NIFTY500_URL = f"https://{DOMAIN_ARCHIVE}/content/indices/ind_nifty500list.csv"
 NIFTY500_ALT_URL = f"https://{DOMAIN_NIFTY}/IndexConstituent/ind_nifty500list.csv"
 TG_SEND_URL = f"https://{DOMAIN_TG}/bot{BOT_TOKEN}/sendMessage"
@@ -55,7 +58,7 @@ def get_nifty500_symbols():
                 lines = [line for line in resp.text.splitlines() if line.strip()]
                 reader = csv.DictReader(lines)
                 for row in reader:
-                    sym = row.get("Symbol", "").strip()
+                    sym = row.get("Symbol", "").strip().upper()
                     if sym:
                         symbols.add(sym)
                 if symbols:
@@ -65,13 +68,9 @@ def get_nifty500_symbols():
             print(f"Warning fetching Nifty 500 list: {e}")
     return symbols
 
-def fetch_bulk_block_deals(today_str, universe):
+def fetch_bulk_block_deals(today_str, symbols):
     raw_deals = []
-    sources = [
-        ("BULK", NSE_BULK_URL),
-        ("BLOCK", NSE_BLOCK_URL),
-    ]
-    for deal_type, url in sources:
+    for deal_type, url in [("BULK", NSE_BULK_URL), ("BLOCK", NSE_BLOCK_URL)]:
         try:
             resp = requests.get(url, headers=HEADERS, timeout=20)
             print(f"{deal_type} HTTP Status: {resp.status_code}")
@@ -84,7 +83,6 @@ def fetch_bulk_block_deals(today_str, universe):
                         for k, v in row.items()
                         if k is not None and v is not None
                     }
-                    clean_row["dealType"] = deal_type
                     raw_deals.append(clean_row)
         except Exception as e:
             print(f"Warning fetching {deal_type} CSV: {e}")
@@ -95,8 +93,8 @@ def fetch_bulk_block_deals(today_str, universe):
         if deal_date and deal_date != today_str:
             continue
 
-        symbol = d.get("Symbol", "")
-        if universe and symbol not in universe:
+        symbol = d.get("Symbol", "").upper()
+        if symbols and symbol not in symbols:
             continue
 
         try:
@@ -115,55 +113,94 @@ def fetch_bulk_block_deals(today_str, universe):
 
     return sorted(filtered, key=lambda x: x["qty"], reverse=True)[:TOP_N_BULK_BLOCK]
 
-def fetch_insider_deals(today_str, universe):
-    """Fetches SEBI PIT Regulation 7(2) Insider Trading disclosures for today."""
-    session = requests.Session()
+def fetch_insider_deals(ist_now):
+    """Fetches all SEBI PIT Insider disclosures from NSE (with DD-MM-YYYY) and BSE API fallback."""
+    filtered = []
+    dd_mm_yyyy = ist_now.strftime("%d-%m-%Y")
+    yyyymmdd = ist_now.strftime("%Y%m%d")
+
+    # 1. Try NSE Insider API first
     try:
-        session.get(NSE_HOME, headers=HEADERS, timeout=15)
+        session = requests.Session()
+        session.get(NSE_HOME, headers=HEADERS, timeout=12)
         resp = session.get(
             NSE_INSIDER_API,
-            params={"index": "equities", "from_date": today_str, "to_date": today_str},
+            params={"index": "equities", "from_date": dd_mm_yyyy, "to_date": dd_mm_yyyy},
             headers={**HEADERS, "Accept": "application/json, text/plain, */*"},
-            timeout=15
+            timeout=12
         )
-        print(f"INSIDER API HTTP Status: {resp.status_code}")
-        if resp.status_code != 200:
-            return []
-
-        records = resp.json().get("data", [])
-        print(f"Fetched {len(records)} raw insider disclosures.")
+        print(f"NSE INSIDER HTTP Status: {resp.status_code}")
+        if resp.status_code == 200:
+            for r in resp.json().get("data", []):
+                sym = str(r.get("symbol", "")).strip().upper()
+                mode = str(r.get("tdpTransactionType", "")).strip()
+                if "BUY" not in mode.upper() and "SELL" not in mode.upper():
+                    continue
+                try:
+                    qty = float(str(r.get("secAcq", "0")).replace(",", ""))
+                    val = float(str(r.get("secVal", "0")).replace(",", ""))
+                    avg_price = round(val / qty, 2) if qty > 0 and val > 0 else 0
+                except ValueError:
+                    continue
+                if qty > 0:
+                    filtered.append({
+                        "qty": qty,
+                        "price": avg_price,
+                        "client": str(r.get("acqName", "")).strip(),
+                        "symbol": sym,
+                        "action": mode
+                    })
     except Exception as e:
-        print(f"Warning fetching Insider API: {e}")
-        return []
+        print(f"NSE Insider API skipped: {e}")
 
-    filtered = []
-    for r in records:
-        symbol = str(r.get("symbol", "")).strip()
-        if universe and symbol not in universe:
-            continue
-
-        mode = str(r.get("tdpTransactionType", "")).strip()  # e.g., Buy, Sell, Pledge
-        if "BUY" not in mode.upper() and "SELL" not in mode.upper():
-            continue
-
+    # 2. Automatic fallback to BSE's open Insider Trading API if NSE returned 0
+    if not filtered:
         try:
-            qty = float(str(r.get("secAcq", "0")).replace(",", ""))
-            val = float(str(r.get("secVal", "0")).replace(",", ""))
-            avg_price = round(val / qty, 2) if qty > 0 and val > 0 else 0
-        except ValueError:
-            continue
+            bse_headers = {
+                "User-Agent": HEADERS["User-Agent"],
+                "Accept": "application/json, text/plain, */*",
+                "Referer": f"https://{DOMAIN_BSE_WEB}/"
+            }
+            resp = requests.get(
+                BSE_INSIDER_API,
+                params={"scripcode": "", "fromdate": yyyymmdd, "todate": yyyymmdd, "segment": "Equity"},
+                headers=bse_headers,
+                timeout=15
+            )
+            print(f"BSE INSIDER HTTP Status: {resp.status_code}")
+            if resp.status_code == 200:
+                data = resp.json()
+                rows = data if isinstance(data, list) else data.get("Table", [])
+                print(f"Fetched {len(rows)} raw BSE insider rows.")
+                for r in rows:
+                    raw_comp = str(r.get("COMP_NAME", r.get("Company", ""))).strip()
+                    clean_comp = raw_comp.replace("LIMITED", "").replace("Limited", "").replace("LTD.", "").replace("Ltd.", "").replace("-$", "").strip()
 
-        if qty <= 0:
-            continue
+                    mode = str(r.get("MODE", r.get("TransactionType", ""))).strip()
+                    if "ACQUISITION" in mode.upper() or "BUY" in mode.upper():
+                        action = "Buy"
+                    elif "DISPOSAL" in mode.upper() or "SELL" in mode.upper() or "SALE" in mode.upper():
+                        action = "Sell"
+                    else:
+                        continue
 
-        filtered.append({
-            "qty": qty,
-            "price": avg_price,
-            "client": str(r.get("acqName", "")).strip(),
-            "role": str(r.get("personCategory", "")).strip(),
-            "symbol": symbol,
-            "action": mode
-        })
+                    try:
+                        qty = float(str(r.get("NO_OF_SEC", r.get("Quantity", "0"))).replace(",", ""))
+                        val = float(str(r.get("VALUE", r.get("Value", "0"))).replace(",", ""))
+                        avg_price = round(val / qty, 2) if qty > 0 and val > 0 else 0
+                    except ValueError:
+                        continue
+
+                    if qty > 0:
+                        filtered.append({
+                            "qty": qty,
+                            "price": avg_price,
+                            "client": str(r.get("ACQ_NAME", r.get("PersonName", ""))).strip(),
+                            "symbol": clean_comp,
+                            "action": action
+                        })
+        except Exception as e:
+            print(f"BSE Insider API warning: {e}")
 
     return sorted(filtered, key=lambda x: x["qty"], reverse=True)[:TOP_N_INSIDER]
 
@@ -181,9 +218,9 @@ def main():
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     today_str = ist_now.strftime("%d-%b-%Y").upper()
 
-    universe = get_nifty500_symbols()
-    bulk_block = fetch_bulk_block_deals(today_str, universe)
-    insider = fetch_insider_deals(today_str, universe)
+    symbols = get_nifty500_symbols()
+    bulk_block = fetch_bulk_block_deals(today_str, symbols)
+    insider = fetch_insider_deals(ist_now)
 
     sections = []
 
@@ -200,7 +237,7 @@ def main():
                 f"{idx}. {emoji} <b>{symbol}</b> ({verb}) <code>{qty_str} @ ₹{d['price']}</code> — <code>{client}</code>"
             )
         sections.append(
-            f"📊 <b>NSE Bulk/Block Deals (&gt;₹15k Cr | {ist_now.strftime('%d %b %Y')})</b>\n"
+            f"📊 <b>Bulk/Block Deals (&gt;₹15k Cr | {ist_now.strftime('%d %b %Y')})</b>\n"
             + "\n".join(lines)
         )
 
@@ -208,26 +245,3 @@ def main():
         lines = []
         for idx, d in enumerate(insider, start=1):
             is_buy = "BUY" in d["action"].upper()
-            emoji = "🟢" if is_buy else "🔴"
-            verb = "B" if is_buy else "S"
-            qty_str = format_indian_number(d["qty"])
-            price_txt = f" @ ₹{d['price']}" if d["price"] > 0 else ""
-            symbol = html.escape(d["symbol"])
-            client = html.escape(d["client"])
-            lines.append(
-                f"{idx}. {emoji} <b>{symbol}</b> ({verb}) <code>{qty_str}{price_txt}</code> — <code>{client}</code>"
-            )
-        sections.append(
-            f"🏛 <b>NSE Insider Deals (Promoter/PIT | {ist_now.strftime('%d %b %Y')})</b>\n"
-            + "\n".join(lines)
-        )
-
-    if sections:
-        for sec in sections:
-            send_telegram(sec)
-        print(f"Sent {len(bulk_block)} Bulk/Block and {len(insider)} Insider deals to Telegram.")
-    else:
-        print(f"No >₹15k Cr Bulk/Block or Insider deals found for {today_str}.")
-
-if __name__ == "__main__":
-    main()
