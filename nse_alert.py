@@ -1,25 +1,27 @@
 import csv
 import html
 import os
-import time
 from datetime import datetime, timezone, timedelta
 import requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
 
-TOP_N_DEALS = 20          # Send up to Top 20 deals
-MIN_MCAP_CRORES = 15000   # Only include stocks with Market Cap > ₹15,000 Cr
+TOP_N_BULK_BLOCK = 20     # Top 20 Bulk/Block deals by share quantity
+TOP_N_INSIDER = 15        # Top 15 Insider (PIT) deals by share quantity
 
 # Build domains cleanly without inline URL auto-linking
 DOMAIN_NSE = ".".join(["www", "nseindia", "com"])
 DOMAIN_ARCHIVE = ".".join(["nsearchives", "nseindia", "com"])
+DOMAIN_NIFTY = ".".join(["www", "niftyindices", "com"])
 DOMAIN_TG = ".".join(["api", "telegram", "org"])
 
 NSE_HOME = f"https://{DOMAIN_NSE}"
 NSE_BULK_URL = f"https://{DOMAIN_ARCHIVE}/content/equities/bulk.csv"
 NSE_BLOCK_URL = f"https://{DOMAIN_ARCHIVE}/content/equities/block.csv"
-NSE_QUOTE_API = f"https://{DOMAIN_NSE}/api/quote-equity"
+NSE_INSIDER_API = f"https://{DOMAIN_NSE}/api/corporates-pit"
+NIFTY500_URL = f"https://{DOMAIN_ARCHIVE}/content/indices/ind_nifty500list.csv"
+NIFTY500_ALT_URL = f"https://{DOMAIN_NIFTY}/IndexConstituent/ind_nifty500list.csv"
 TG_SEND_URL = f"https://{DOMAIN_TG}/bot{BOT_TOKEN}/sendMessage"
 
 HEADERS = {
@@ -43,8 +45,28 @@ def format_indian_number(num):
         parts.append(rest)
     return ",".join(reversed(parts)) + "," + last3
 
-def fetch_nse_csv_deals():
-    deals = []
+def get_nifty500_symbols():
+    """Fetches NSE's official Nifty 500 constituent list (~>₹15,000 Cr MCap universe)."""
+    symbols = set()
+    for url in [NIFTY500_URL, NIFTY500_ALT_URL]:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=15)
+            if resp.status_code == 200 and "Symbol" in resp.text:
+                lines = [line for line in resp.text.splitlines() if line.strip()]
+                reader = csv.DictReader(lines)
+                for row in reader:
+                    sym = row.get("Symbol", "").strip()
+                    if sym:
+                        symbols.add(sym)
+                if symbols:
+                    print(f"Loaded {len(symbols)} Nifty 500 (>~₹15k Cr MCap) symbols.")
+                    return symbols
+        except Exception as e:
+            print(f"Warning fetching Nifty 500 list: {e}")
+    return symbols
+
+def fetch_bulk_block_deals(today_str, universe):
+    raw_deals = []
     sources = [
         ("BULK", NSE_BULK_URL),
         ("BLOCK", NSE_BLOCK_URL),
@@ -63,44 +85,87 @@ def fetch_nse_csv_deals():
                         if k is not None and v is not None
                     }
                     clean_row["dealType"] = deal_type
-                    deals.append(clean_row)
+                    raw_deals.append(clean_row)
         except Exception as e:
             print(f"Warning fetching {deal_type} CSV: {e}")
-    return deals
 
-def get_nse_market_caps(symbols):
-    """Fetches exact Market Cap (in ₹ Crores) directly from NSE's quote API."""
-    mcap_map = {}
-    unique_symbols = sorted(set(s for s in symbols if s))
-    if not unique_symbols:
-        return mcap_map
+    filtered = []
+    for d in raw_deals:
+        deal_date = d.get("Date", "").upper()
+        if deal_date and deal_date != today_str:
+            continue
 
+        symbol = d.get("Symbol", "")
+        if universe and symbol not in universe:
+            continue
+
+        try:
+            qty = float(d.get("Quantity Traded", "0").replace(",", ""))
+            price = float(d.get("Trade Price / Wght. Avg. Price", "0").replace(",", ""))
+        except ValueError:
+            continue
+
+        filtered.append({
+            "qty": qty,
+            "price": price,
+            "client": d.get("Client Name", ""),
+            "symbol": symbol,
+            "action": d.get("Buy/Sell", "")
+        })
+
+    return sorted(filtered, key=lambda x: x["qty"], reverse=True)[:TOP_N_BULK_BLOCK]
+
+def fetch_insider_deals(today_str, universe):
+    """Fetches SEBI PIT Regulation 7(2) Insider Trading disclosures for today."""
     session = requests.Session()
     try:
         session.get(NSE_HOME, headers=HEADERS, timeout=15)
-    except Exception as e:
-        print(f"NSE session init warning: {e}")
+        resp = session.get(
+            NSE_INSIDER_API,
+            params={"index": "equities", "from_date": today_str, "to_date": today_str},
+            headers={**HEADERS, "Accept": "application/json, text/plain, */*"},
+            timeout=15
+        )
+        print(f"INSIDER API HTTP Status: {resp.status_code}")
+        if resp.status_code != 200:
+            return []
 
-    for sym in unique_symbols:
-        try:
-            resp = session.get(
-                NSE_QUOTE_API,
-                params={"symbol": sym},
-                headers=HEADERS,
-                timeout=10
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                sec_info = data.get("securityInfo", {})
-                price_info = data.get("priceInfo", {})
-                issued_shares = float(sec_info.get("issuedSize", 0))
-                last_price = float(price_info.get("lastPrice", 0))
-                if issued_shares > 0 and last_price > 0:
-                    mcap_map[sym] = round((issued_shares * last_price) / 1e7, 2)
-            time.sleep(0.15)  # Polite pacing to avoid rate limits
-        except Exception:
+        records = resp.json().get("data", [])
+        print(f"Fetched {len(records)} raw insider disclosures.")
+    except Exception as e:
+        print(f"Warning fetching Insider API: {e}")
+        return []
+
+    filtered = []
+    for r in records:
+        symbol = str(r.get("symbol", "")).strip()
+        if universe and symbol not in universe:
             continue
-    return mcap_map
+
+        mode = str(r.get("tdpTransactionType", "")).strip()  # e.g., Buy, Sell, Pledge
+        if "BUY" not in mode.upper() and "SELL" not in mode.upper():
+            continue
+
+        try:
+            qty = float(str(r.get("secAcq", "0")).replace(",", ""))
+            val = float(str(r.get("secVal", "0")).replace(",", ""))
+            avg_price = round(val / qty, 2) if qty > 0 and val > 0 else 0
+        except ValueError:
+            continue
+
+        if qty <= 0:
+            continue
+
+        filtered.append({
+            "qty": qty,
+            "price": avg_price,
+            "client": str(r.get("acqName", "")).strip(),
+            "role": str(r.get("personCategory", "")).strip(),
+            "symbol": symbol,
+            "action": mode
+        })
+
+    return sorted(filtered, key=lambda x: x["qty"], reverse=True)[:TOP_N_INSIDER]
 
 def send_telegram(message):
     response = requests.post(
@@ -116,42 +181,15 @@ def main():
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     today_str = ist_now.strftime("%d-%b-%Y").upper()
 
-    deals = fetch_nse_csv_deals()
-    print(f"Fetched {len(deals)} total deals from NSE archives.")
+    universe = get_nifty500_symbols()
+    bulk_block = fetch_bulk_block_deals(today_str, universe)
+    insider = fetch_insider_deals(today_str, universe)
 
-    todays_deals = []
-    for d in deals:
-        deal_date = d.get("Date", "").upper()
-        if deal_date and deal_date != today_str:
-            continue
+    sections = []
 
-        try:
-            qty = float(d.get("Quantity Traded", "0").replace(",", ""))
-            price = float(d.get("Trade Price / Wght. Avg. Price", "0").replace(",", ""))
-        except ValueError:
-            continue
-
-        todays_deals.append({
-            "qty": qty,
-            "price": price,
-            "client": d.get("Client Name", ""),
-            "symbol": d.get("Symbol", ""),
-            "action": d.get("Buy/Sell", "")
-        })
-
-    mcap_map = get_nse_market_caps([d["symbol"] for d in todays_deals])
-    print(f"Retrieved NSE market caps for {len(mcap_map)} symbols.")
-
-    large_cap_deals = [
-        d for d in todays_deals
-        if mcap_map.get(d["symbol"], 0) > MIN_MCAP_CRORES
-    ]
-
-    top_deals = sorted(large_cap_deals, key=lambda x: x["qty"], reverse=True)[:TOP_N_DEALS]
-
-    if top_deals:
+    if bulk_block:
         lines = []
-        for idx, d in enumerate(top_deals, start=1):
+        for idx, d in enumerate(bulk_block, start=1):
             is_buy = "BUY" in d["action"].upper()
             emoji = "🟢" if is_buy else "🔴"
             verb = "B" if is_buy else "S"
@@ -161,14 +199,35 @@ def main():
             lines.append(
                 f"{idx}. {emoji} <b>{symbol}</b> ({verb}) <code>{qty_str} @ ₹{d['price']}</code> — <code>{client}</code>"
             )
-
-        header = (
-            f"📊 <b>NSE Top {len(top_deals)} High-Qty Deals (&gt;₹15k Cr MCap | {ist_now.strftime('%d %b %Y')})</b>\n\n"
+        sections.append(
+            f"📊 <b>NSE Bulk/Block Deals (&gt;₹15k Cr | {ist_now.strftime('%d %b %Y')})</b>\n"
+            + "\n".join(lines)
         )
-        send_telegram(header + "\n".join(lines))
-        print(f"Successfully sent {len(top_deals)} >15k Cr MCap deals to Telegram.")
+
+    if insider:
+        lines = []
+        for idx, d in enumerate(insider, start=1):
+            is_buy = "BUY" in d["action"].upper()
+            emoji = "🟢" if is_buy else "🔴"
+            verb = "B" if is_buy else "S"
+            qty_str = format_indian_number(d["qty"])
+            price_txt = f" @ ₹{d['price']}" if d["price"] > 0 else ""
+            symbol = html.escape(d["symbol"])
+            client = html.escape(d["client"])
+            lines.append(
+                f"{idx}. {emoji} <b>{symbol}</b> ({verb}) <code>{qty_str}{price_txt}</code> — <code>{client}</code>"
+            )
+        sections.append(
+            f"🏛 <b>NSE Insider Deals (Promoter/PIT | {ist_now.strftime('%d %b %Y')})</b>\n"
+            + "\n".join(lines)
+        )
+
+    if sections:
+        for sec in sections:
+            send_telegram(sec)
+        print(f"Sent {len(bulk_block)} Bulk/Block and {len(insider)} Insider deals to Telegram.")
     else:
-        print(f"No deals found with Market Cap > ₹{MIN_MCAP_CRORES} Cr for {today_str}.")
+        print(f"No >₹15k Cr Bulk/Block or Insider deals found for {today_str}.")
 
 if __name__ == "__main__":
     main()
