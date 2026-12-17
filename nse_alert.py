@@ -1,9 +1,13 @@
+import csv
+import io
 import os
+from datetime import datetime, timezone, timedelta
 import requests
 
 BOT_TOKEN = os.environ.get("AAHxAE6iIeceBwiSuxn3_SIqVIiRHDtICgo")
 CHAT_ID = os.environ.get("9180826621")
 
+# Customize your list of Big Players / Institutions (case-insensitive)
 BIG_PLAYERS = [
     "KEDIA", "KACHOLIA", "JHUNJHUNWALA", "KHANNA", "DAMANI",
     "PORINJU", "MUKUL AGRAWAL", "QUANT", "NIPPON", "HDFC MUTUAL",
@@ -11,24 +15,33 @@ BIG_PLAYERS = [
     "GOLDMAN", "MORGAN STANLEY", "BLACKROCK", "VANGUARD", "NOMURA"
 ]
 
-MIN_DEAL_CRORES = 10
+MIN_DEAL_CRORES = 10  # Also alert on any single deal above ₹10 Crore
 
-def get_nse_large_deals():
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://nseindia.com"
-    }
-    session = requests.Session()
-    session.get("https://nseindia.com", headers=headers, timeout=15)
-    response = session.get(
-        "https://nseindia.com",
-        headers=headers,
-        timeout=15
-    )
-    response.raise_for_status()
-    return response.json()
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "*/*",
+    "Referer": "https://nseindia.com"
+}
+
+def fetch_nse_csv_deals():
+    deals = []
+    # NSE publishes daily bulk.csv and block.csv on its archives subdomain
+    urls = [
+        ("BULK", "https://nseindia.com"),
+        ("BLOCK", "https://nseindia.com"),
+    ]
+    for deal_type, url in urls:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=20)
+            if resp.status_code == 200 and "Symbol" in resp.text:
+                reader = csv.DictReader(io.StringIO(resp.text.strip()))
+                for row in reader:
+                    clean_row = {k.strip(): v.strip() for k, v in row.items() if k}
+                    clean_row["dealType"] = deal_type
+                    deals.append(clean_row)
+        except Exception as e:
+            print(f"Warning fetching {deal_type} CSV: {e}")
+    return deals
 
 def send_telegram(message):
     url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
@@ -37,37 +50,54 @@ def send_telegram(message):
         json={"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"},
         timeout=15
     )
+    if not response.ok:
+        print(f"Telegram API Error: {response.text}")
     response.raise_for_status()
 
 def main():
-    data = get_nse_large_deals()
-    deals = data.get("BULK_DEALS_DATA", []) + data.get("BLOCK_DEALS_DATA", [])
+    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    today_str = ist_now.strftime("%d-%b-%Y").upper()  # e.g., 17-DEC-2026
+    
+    deals = fetch_nse_csv_deals()
+    print(f"Fetched {len(deals)} total deals from NSE archives.")
+
     alerts = []
-
     for d in deals:
-        client = d.get("clientName", "").upper()
-        symbol = d.get("symbol", "")
-        action = d.get("buySell", "")
-        qty = float(d.get("qty", 0))
-        price = float(d.get("watp", 0))
-        value_cr = round((qty * price) / 1e7, 2)
+        deal_date = d.get("Date", "").upper()
+        # Only process today's deals (skip stale files on holidays/weekends)
+        if deal_date and deal_date != today_str:
+            continue
 
-        is_big_player = any(name in client for name in BIG_PLAYERS)
+        client = d.get("Client Name", "")
+        symbol = d.get("Symbol", "")
+        action = d.get("Buy/Sell", "")
+        deal_type = d.get("dealType", "")
+        
+        try:
+            qty = float(d.get("Quantity Traded", "0").replace(",", ""))
+            price = float(d.get("Trade Price / Wght. Avg. Price", "0").replace(",", ""))
+        except ValueError:
+            continue
+
+        value_cr = round((qty * price) / 1e7, 2)
+        is_big_player = any(name in client.upper() for name in BIG_PLAYERS)
+
         if is_big_player or value_cr >= MIN_DEAL_CRORES:
             emoji = "🟢 BUY" if "BUY" in action.upper() else "🔴 SELL"
             alerts.append(
-                f"{emoji} | *{symbol}*\n"
-                f"👤 {d.get('clientName')}\n"
+                f"{emoji} ({deal_type}) | *{symbol}*\n"
+                f"👤 {client}\n"
                 f"💰 ₹{value_cr} Cr ({int(qty):,} shares @ ₹{price})"
             )
 
     if alerts:
-        header = "📊 *NSE Big Player Deals Today*\n\n"
+        header = f"📊 *NSE Big Player Deals ({ist_now.strftime('%d %b %Y')})*\n\n"
         for i in range(0, len(alerts), 15):
             chunk = "\n\n".join(alerts[i:i+15])
             send_telegram(header + chunk if i == 0 else chunk)
+        print(f"Sent {len(alerts)} alerts to Telegram.")
     else:
-        print("No matching big player deals found today.")
+        print(f"No matching big player deals found for {today_str}.")
 
 if __name__ == "__main__":
     main()
