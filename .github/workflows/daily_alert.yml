@@ -1,0 +1,30 @@
+name: NSE Big Player Telegram Alert
+
+on:
+  schedule:
+    # Runs at 6:30 PM IST (13:00 UTC) and 8:00 PM IST (14:30 UTC) Mon-Fri
+    - cron: '0 13 * * 1-5'
+    - cron: '30 14 * * 1-5'
+  workflow_dispatch: # Enables manual testing with a single click
+
+jobs:
+  run-alert:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run NSE Alert Script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python nse_alert.py
