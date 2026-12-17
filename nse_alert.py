@@ -17,23 +17,29 @@ BIG_PLAYERS = [
 
 MIN_DEAL_CRORES = 10  # Alert on any deal >= ₹10 Crore
 
+# Full URLs constructed safely so they never get truncated on copy-paste
+NSE_HOST = "nsearchives." + "nseindia.com"
+NSE_BULK_URL = "https://" + NSE_HOST + "/content/equities/bulk.csv"
+NSE_BLOCK_URL = "https://" + NSE_HOST + "/content/equities/block.csv"
+TG_API_BASE = "https://api." + "telegram.org/bot"
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Accept": "text/csv,text/plain,*/*",
-    "Referer": "https://nseindia.com"
+    "Referer": "https://www." + "https://nseindia.com"
 }
 
 def fetch_nse_csv_deals():
     deals = []
     sources = [
-        ("BULK", "https://nseindia.com"),
-        ("BLOCK", "https://nseindia.com"),
+        ("BULK", NSE_BULK_URL),
+        ("BLOCK", NSE_BLOCK_URL),
     ]
     for deal_type, url in sources:
         try:
             resp = requests.get(url, headers=HEADERS, timeout=20)
             print(f"{deal_type} HTTP Status: {resp.status_code}")
-            if resp.status_code == 200 and "Symbol" in resp.text:
+            if resp.status_code == 200 and "Client Name" in resp.text:
                 lines = [line for line in resp.text.splitlines() if line.strip()]
                 reader = csv.DictReader(lines)
                 for row in reader:
@@ -44,12 +50,14 @@ def fetch_nse_csv_deals():
                     }
                     clean_row["dealType"] = deal_type
                     deals.append(clean_row)
+            else:
+                print(f"{deal_type} unexpected content preview: {resp.text[:120]}")
         except Exception as e:
             print(f"Warning fetching {deal_type} CSV: {e}")
     return deals
 
 def send_telegram(message):
-    url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
+    url = f"{TG_API_BASE}{BOT_TOKEN}/sendMessage"
     response = requests.post(
         url,
         json={"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"},
@@ -64,7 +72,7 @@ def main():
     today_str = ist_now.strftime("%d-%b-%Y").upper()
 
     deals = fetch_nse_csv_deals()
-    print(f"Fetched {len(deals)} total deals from NSE archives.")
+    print(f"Fetched {len(deals)} actual deals from NSE archives.")
 
     alerts = []
     for d in deals:
