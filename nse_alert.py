@@ -1,6 +1,7 @@
 import csv
 import html
 import os
+import time
 from datetime import datetime, timezone, timedelta
 import requests
 
@@ -10,17 +11,22 @@ CHAT_ID = os.environ.get("CHAT_ID")
 TOP_N_DEALS = 20          # Send up to Top 20 deals
 MIN_MCAP_CRORES = 15000   # Only include stocks with Market Cap > ₹15,000 Cr
 
-# Full URLs constructed safely so they never get truncated on copy-paste
-NSE_HOST = "nsearchives." + "nseindia.com"
-NSE_BULK_URL = "https://" + NSE_HOST + "/content/equities/bulk.csv"
-NSE_BLOCK_URL = "https://" + NSE_HOST + "/content/equities/block.csv"
-TG_API_BASE = "https://api." + "telegram.org/bot"
-YF_QUOTE_URL = "https://query1.finance." + "https://yahoo.com"
+# Build domains cleanly without inline URL auto-linking
+DOMAIN_NSE = ".".join(["www", "nseindia", "com"])
+DOMAIN_ARCHIVE = ".".join(["nsearchives", "nseindia", "com"])
+DOMAIN_TG = ".".join(["api", "telegram", "org"])
+
+NSE_HOME = f"https://{DOMAIN_NSE}"
+NSE_BULK_URL = f"https://{DOMAIN_ARCHIVE}/content/equities/bulk.csv"
+NSE_BLOCK_URL = f"https://{DOMAIN_ARCHIVE}/content/equities/block.csv"
+NSE_QUOTE_API = f"https://{DOMAIN_NSE}/api/quote-equity"
+TG_SEND_URL = f"https://{DOMAIN_TG}/bot{BOT_TOKEN}/sendMessage"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "text/csv,text/plain,*/*",
-    "Referer": "https://www." + "https://nseindia.com"
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": f"{NSE_HOME}/"
 }
 
 def format_indian_number(num):
@@ -62,39 +68,43 @@ def fetch_nse_csv_deals():
             print(f"Warning fetching {deal_type} CSV: {e}")
     return deals
 
-def get_market_caps_in_crores(symbols):
-    """Fetches market cap (in ₹ Crores) for a list of NSE symbols in one batch."""
+def get_nse_market_caps(symbols):
+    """Fetches exact Market Cap (in ₹ Crores) directly from NSE's quote API."""
     mcap_map = {}
-    unique_symbols = list(set(s for s in symbols if s))
+    unique_symbols = sorted(set(s for s in symbols if s))
     if not unique_symbols:
         return mcap_map
 
-    # Query in batches of 40 symbols
-    for i in range(0, len(unique_symbols), 40):
-        batch = unique_symbols[i:i+40]
-        yf_tickers = ",".join(f"{sym}.NS" for sym in batch)
+    session = requests.Session()
+    try:
+        session.get(NSE_HOME, headers=HEADERS, timeout=15)
+    except Exception as e:
+        print(f"NSE session init warning: {e}")
+
+    for sym in unique_symbols:
         try:
-            resp = requests.get(
-                YF_QUOTE_URL,
-                params={"symbols": yf_tickers},
-                headers={"User-Agent": HEADERS["User-Agent"]},
-                timeout=15
+            resp = session.get(
+                NSE_QUOTE_API,
+                params={"symbol": sym},
+                headers=HEADERS,
+                timeout=10
             )
             if resp.status_code == 200:
-                results = resp.json().get("quoteResponse", {}).get("result", [])
-                for item in results:
-                    raw_sym = item.get("symbol", "").replace(".NS", "")
-                    mcap_inr = item.get("marketCap")
-                    if raw_sym and mcap_inr:
-                        mcap_map[raw_sym] = round(mcap_inr / 1e7, 2)
-        except Exception as e:
-            print(f"Warning fetching market caps: {e}")
+                data = resp.json()
+                sec_info = data.get("securityInfo", {})
+                price_info = data.get("priceInfo", {})
+                issued_shares = float(sec_info.get("issuedSize", 0))
+                last_price = float(price_info.get("lastPrice", 0))
+                if issued_shares > 0 and last_price > 0:
+                    mcap_map[sym] = round((issued_shares * last_price) / 1e7, 2)
+            time.sleep(0.15)  # Polite pacing to avoid rate limits
+        except Exception:
+            continue
     return mcap_map
 
 def send_telegram(message):
-    url = f"{TG_API_BASE}{BOT_TOKEN}/sendMessage"
     response = requests.post(
-        url,
+        TG_SEND_URL,
         json={"chat_id": CHAT_ID, "text": message, "parse_mode": "HTML"},
         timeout=15
     )
@@ -129,17 +139,14 @@ def main():
             "action": d.get("Buy/Sell", "")
         })
 
-    # Fetch market caps for all symbols traded today
-    mcap_map = get_market_caps_in_crores([d["symbol"] for d in todays_deals])
-    print(f"Retrieved market caps for {len(mcap_map)} symbols.")
+    mcap_map = get_nse_market_caps([d["symbol"] for d in todays_deals])
+    print(f"Retrieved NSE market caps for {len(mcap_map)} symbols.")
 
-    # Filter strictly for stocks with Market Cap > ₹15,000 Cr
     large_cap_deals = [
         d for d in todays_deals
         if mcap_map.get(d["symbol"], 0) > MIN_MCAP_CRORES
     ]
 
-    # Sort by highest share quantity first, then take Top 20
     top_deals = sorted(large_cap_deals, key=lambda x: x["qty"], reverse=True)[:TOP_N_DEALS]
 
     if top_deals:
