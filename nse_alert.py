@@ -10,7 +10,6 @@ CHAT_ID = os.environ.get("CHAT_ID")
 TOP_N_BULK_BLOCK = 20     # Top 20 Bulk/Block deals (>15k Cr MCap)
 TOP_N_INSIDER = 20        # Top 20 Insider deals (all market caps)
 
-# Build domains cleanly without inline URL auto-linking
 DOMAIN_NSE = ".".join(["www", "nseindia", "com"])
 DOMAIN_ARCHIVE = ".".join(["nsearchives", "nseindia", "com"])
 DOMAIN_NIFTY = ".".join(["www", "niftyindices", "com"])
@@ -49,7 +48,6 @@ def format_indian_number(num):
     return ",".join(reversed(parts)) + "," + last3
 
 def get_nifty500_symbols():
-    """Fetches NSE's official Nifty 500 constituent list (~>₹15,000 Cr MCap universe)."""
     symbols = set()
     for url in [NIFTY500_URL, NIFTY500_ALT_URL]:
         try:
@@ -62,7 +60,7 @@ def get_nifty500_symbols():
                     if sym:
                         symbols.add(sym)
                 if symbols:
-                    print(f"Loaded {len(symbols)} Nifty 500 (>~₹15k Cr MCap) symbols.")
+                    print(f"Loaded {len(symbols)} Nifty 500 symbols.")
                     return symbols
         except Exception as e:
             print(f"Warning fetching Nifty 500 list: {e}")
@@ -92,17 +90,14 @@ def fetch_bulk_block_deals(today_str, symbols):
         deal_date = d.get("Date", "").upper()
         if deal_date and deal_date != today_str:
             continue
-
         symbol = d.get("Symbol", "").upper()
         if symbols and symbol not in symbols:
             continue
-
         try:
             qty = float(d.get("Quantity Traded", "0").replace(",", ""))
             price = float(d.get("Trade Price / Wght. Avg. Price", "0").replace(",", ""))
         except ValueError:
             continue
-
         filtered.append({
             "qty": qty,
             "price": price,
@@ -114,12 +109,10 @@ def fetch_bulk_block_deals(today_str, symbols):
     return sorted(filtered, key=lambda x: x["qty"], reverse=True)[:TOP_N_BULK_BLOCK]
 
 def fetch_insider_deals(ist_now):
-    """Fetches all SEBI PIT Insider disclosures from NSE (with DD-MM-YYYY) and BSE API fallback."""
     filtered = []
     dd_mm_yyyy = ist_now.strftime("%d-%m-%Y")
     yyyymmdd = ist_now.strftime("%Y%m%d")
 
-    # 1. Try NSE Insider API first
     try:
         session = requests.Session()
         session.get(NSE_HOME, headers=HEADERS, timeout=12)
@@ -153,7 +146,6 @@ def fetch_insider_deals(ist_now):
     except Exception as e:
         print(f"NSE Insider API skipped: {e}")
 
-    # 2. Automatic fallback to BSE's open Insider Trading API if NSE returned 0
     if not filtered:
         try:
             bse_headers = {
@@ -175,7 +167,6 @@ def fetch_insider_deals(ist_now):
                 for r in rows:
                     raw_comp = str(r.get("COMP_NAME", r.get("Company", ""))).strip()
                     clean_comp = raw_comp.replace("LIMITED", "").replace("Limited", "").replace("LTD.", "").replace("Ltd.", "").replace("-$", "").strip()
-
                     mode = str(r.get("MODE", r.get("TransactionType", ""))).strip()
                     if "ACQUISITION" in mode.upper() or "BUY" in mode.upper():
                         action = "Buy"
@@ -183,14 +174,12 @@ def fetch_insider_deals(ist_now):
                         action = "Sell"
                     else:
                         continue
-
                     try:
                         qty = float(str(r.get("NO_OF_SEC", r.get("Quantity", "0"))).replace(",", ""))
                         val = float(str(r.get("VALUE", r.get("Value", "0"))).replace(",", ""))
                         avg_price = round(val / qty, 2) if qty > 0 and val > 0 else 0
                     except ValueError:
                         continue
-
                     if qty > 0:
                         filtered.append({
                             "qty": qty,
@@ -204,6 +193,18 @@ def fetch_insider_deals(ist_now):
 
     return sorted(filtered, key=lambda x: x["qty"], reverse=True)[:TOP_N_INSIDER]
 
+def format_line(idx, d):
+    is_buy = "BUY" in d["action"].upper()
+    emoji = "🟢" if is_buy else "🔴"
+    verb = "B" if is_buy else "S"
+    qty_str = format_indian_number(d["qty"])
+    price_txt = f" @ ₹{d['price']}" if d["price"] > 0 else ""
+    symbol = html.escape(d["symbol"])
+    client = html.escape(d["client"])
+    c_open = "<" + "code" + ">"
+    c_close = "</" + "code" + ">"
+    return f"{idx}. {emoji} <b>{symbol}</b> ({verb}) {c_open}{qty_str}{price_txt}{c_close} — {c_open}{client}{c_close}"
+
 def send_telegram(message):
     response = requests.post(
         TG_SEND_URL,
@@ -215,6 +216,7 @@ def send_telegram(message):
     response.raise_for_status()
 
 def main():
+    print("Starting NSE/BSE Alert Script...")
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     today_str = ist_now.strftime("%d-%b-%Y").upper()
 
@@ -222,26 +224,18 @@ def main():
     bulk_block = fetch_bulk_block_deals(today_str, symbols)
     insider = fetch_insider_deals(ist_now)
 
-    sections = []
-
     if bulk_block:
-        lines = []
-        for idx, d in enumerate(bulk_block, start=1):
-            is_buy = "BUY" in d["action"].upper()
-            emoji = "🟢" if is_buy else "🔴"
-            verb = "B" if is_buy else "S"
-            qty_str = format_indian_number(d["qty"])
-            symbol = html.escape(d["symbol"])
-            client = html.escape(d["client"])
-            lines.append(
-                f"{idx}. {emoji} <b>{symbol}</b> ({verb}) <code>{qty_str} @ ₹{d['price']}</code> — <code>{client}</code>"
-            )
-        sections.append(
-            f"📊 <b>Bulk/Block Deals (&gt;₹15k Cr | {ist_now.strftime('%d %b %Y')})</b>\n"
-            + "\n".join(lines)
-        )
+        lines = [format_line(idx, d) for idx, d in enumerate(bulk_block, start=1)]
+        msg = f"📊 <b>Bulk/Block Deals (&gt;₹15k Cr | {ist_now.strftime('%d %b %Y')})</b>\n" + "\n".join(lines)
+        send_telegram(msg)
+        print(f"Sent {len(bulk_block)} Bulk/Block deals.")
 
     if insider:
-        lines = []
-        for idx, d in enumerate(insider, start=1):
-            is_buy = "BUY" in d["action"].upper()
+        lines = [format_line(idx, d) for idx, d in enumerate(insider, start=1)]
+        msg = f"🏛 <b>Insider Deals ({ist_now.strftime('%d %b %Y')})</b>\n" + "\n".join(lines)
+        send_telegram(msg)
+        print(f"Sent {len(insider)} Insider deals.")
+
+    if not bulk_block and not insider:
+        print(f"No Bulk/Block or Insider deals found for {today_str}.")
+
