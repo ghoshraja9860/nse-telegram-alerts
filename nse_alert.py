@@ -4,8 +4,8 @@ import os
 from datetime import datetime, timezone, timedelta
 import requests
 
-BOT_TOKEN = os.environ.get("AAHxAE6iIeceBwiSuxn3_SIqVIiRHDtICgo")
-CHAT_ID = os.environ.get("9180826621")
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+CHAT_ID = os.environ.get("CHAT_ID")
 
 # Customize your list of Big Players / Institutions (case-insensitive)
 BIG_PLAYERS = [
@@ -15,28 +15,34 @@ BIG_PLAYERS = [
     "GOLDMAN", "MORGAN STANLEY", "BLACKROCK", "VANGUARD", "NOMURA"
 ]
 
-MIN_DEAL_CRORES = 10  # Also alert on any single deal above ₹10 Crore
+MIN_DEAL_CRORES = 10  # Alert on any deal >= ₹10 Crore
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "*/*",
+    "Accept": "text/csv,text/plain,*/*",
     "Referer": "https://nseindia.com"
 }
 
 def fetch_nse_csv_deals():
     deals = []
-    # NSE publishes daily bulk.csv and block.csv on its archives subdomain
-    urls = [
+    # Official NSE archive CSV endpoints
+    sources = [
         ("BULK", "https://nseindia.com"),
         ("BLOCK", "https://nseindia.com"),
     ]
-    for deal_type, url in urls:
+    for deal_type, url in sources:
         try:
             resp = requests.get(url, headers=HEADERS, timeout=20)
+            print(f"{deal_type} HTTP Status: {resp.status_code}")
             if resp.status_code == 200 and "Symbol" in resp.text:
-                reader = csv.DictReader(io.StringIO(resp.text.strip()))
+                lines = [line for line in resp.text.splitlines() if line.strip()]
+                reader = csv.DictReader(lines)
                 for row in reader:
-                    clean_row = {k.strip(): v.strip() for k, v in row.items() if k}
+                    clean_row = {
+                        str(k).strip(): str(v).strip()
+                        for k, v in row.items()
+                        if k is not None and v is not None
+                    }
                     clean_row["dealType"] = deal_type
                     deals.append(clean_row)
         except Exception as e:
@@ -56,15 +62,14 @@ def send_telegram(message):
 
 def main():
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-    today_str = ist_now.strftime("%d-%b-%Y").upper()  # e.g., 17-DEC-2026
-    
+    today_str = ist_now.strftime("%d-%b-%Y").upper()
+
     deals = fetch_nse_csv_deals()
-    print(f"Fetched {len(deals)} total deals from NSE archives.")
+    print(f"Fetched {len(deals)} total rows from NSE archives.")
 
     alerts = []
     for d in deals:
         deal_date = d.get("Date", "").upper()
-        # Only process today's deals (skip stale files on holidays/weekends)
         if deal_date and deal_date != today_str:
             continue
 
@@ -72,7 +77,7 @@ def main():
         symbol = d.get("Symbol", "")
         action = d.get("Buy/Sell", "")
         deal_type = d.get("dealType", "")
-        
+
         try:
             qty = float(d.get("Quantity Traded", "0").replace(",", ""))
             price = float(d.get("Trade Price / Wght. Avg. Price", "0").replace(",", ""))
@@ -95,7 +100,7 @@ def main():
         for i in range(0, len(alerts), 15):
             chunk = "\n\n".join(alerts[i:i+15])
             send_telegram(header + chunk if i == 0 else chunk)
-        print(f"Sent {len(alerts)} alerts to Telegram.")
+        print(f"Successfully sent {len(alerts)} alerts to Telegram.")
     else:
         print(f"No matching big player deals found for {today_str}.")
 
