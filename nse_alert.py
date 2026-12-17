@@ -1,5 +1,4 @@
 import csv
-import io
 import os
 from datetime import datetime, timezone, timedelta
 import requests
@@ -12,7 +11,8 @@ BIG_PLAYERS = [
     "KEDIA", "KACHOLIA", "JHUNJHUNWALA", "KHANNA", "DAMANI",
     "PORINJU", "MUKUL AGRAWAL", "QUANT", "NIPPON", "HDFC MUTUAL",
     "SBI MUTUAL", "ICICI PRUDENTIAL", "MOTILAL OSWAL", "GQG",
-    "GOLDMAN", "MORGAN STANLEY", "BLACKROCK", "VANGUARD", "NOMURA"
+    "GOLDMAN", "MORGAN STANLEY", "BLACKROCK", "VANGUARD", "NOMURA",
+    "MIRAE", "FRANKLIN", "CARNELIAN", "PEAK XV", "SEQUOIA"
 ]
 
 MIN_DEAL_CRORES = 10  # Alert on any deal >= ₹10 Crore
@@ -25,7 +25,6 @@ HEADERS = {
 
 def fetch_nse_csv_deals():
     deals = []
-    # Official NSE archive CSV endpoints
     sources = [
         ("BULK", "https://nseindia.com"),
         ("BLOCK", "https://nseindia.com"),
@@ -65,7 +64,7 @@ def main():
     today_str = ist_now.strftime("%d-%b-%Y").upper()
 
     deals = fetch_nse_csv_deals()
-    print(f"Fetched {len(deals)} total rows from NSE archives.")
+    print(f"Fetched {len(deals)} total deals from NSE archives.")
 
     alerts = []
     for d in deals:
