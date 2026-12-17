@@ -215,7 +215,7 @@ def send_telegram(message):
         print(f"Telegram API Error: {response.text}")
     response.raise_for_status()
 
-def main():
+def run_alerts():
     print("Starting NSE/BSE Alert Script...")
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     today_str = ist_now.strftime("%d-%b-%Y").upper()
@@ -237,5 +237,3 @@ def main():
         print(f"Sent {len(insider)} Insider deals.")
 
     if not bulk_block and not insider:
-        print(f"No Bulk/Block or Insider deals found for {today_str}.")
-
