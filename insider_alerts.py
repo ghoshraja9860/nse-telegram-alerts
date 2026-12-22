@@ -13,9 +13,9 @@ CHAT_IDS = [
 ]
 MIN_VALUE_INR = 400000  # Minimum deal value in ₹ (400000 = ₹4 Lakhs)
 
-NSE_RSS = "https://nseindia.com"
-BSE_PIT = "https://bseindia.com"
-TG_URL = f"https://telegram.org{BOT_TOKEN}/sendMessage"
+NSE_RSS = "https://" + ".".join(["nsearchives", "nseindia", "com"]) + "/content/RSS/InsiderTrading.xml"
+BSE_PIT = "https://" + ".".join(["api", "bseindia", "com"]) + "/BseIndiaAPI/api/InsiderTrading/w"
+TG_URL = "https://" + ".".join(["api", "telegram", "org"]) + f"/bot{BOT_TOKEN}/sendMessage"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -37,9 +37,9 @@ def fmt_inr(num):
 def get_nse_insider_rss(ist_now):
     deals = []
     today_patterns = [
-        ist_now.strftime("%d-%b-%Y").upper(),  # e.g., 22-DEC-2026
-        ist_now.strftime("%d %b %Y").upper(),  # e.g., 22 DEC 2026
-        ist_now.strftime("%d-%m-%Y"),          # e.g., 22-12-2026
+        ist_now.strftime("%d-%b-%Y").upper(),  # 22-DEC-2026
+        ist_now.strftime("%d %b %Y").upper(),  # 22 DEC 2026
+        ist_now.strftime("%d-%m-%Y"),          # 22-12-2026
     ]
     try:
         r = requests.get(NSE_RSS, headers=HEADERS, timeout=20)
@@ -47,7 +47,9 @@ def get_nse_insider_rss(ist_now):
         if r.status_code != 200:
             return deals
 
-        root = ET.fromstring(r.content)
+        # Fix unescaped '&' characters in NSE XML (e.g., M&M) before parsing
+        clean_xml = re.sub(r"&(?!amp;|lt;|gt;|apos;|quot;|#\d+;)", "&amp;", r.text)
+        root = ET.fromstring(clean_xml)
         items = root.findall(".//item")
         print(f"NSE RSS total items in feed: {len(items)}")
 
@@ -67,7 +69,6 @@ def get_nse_insider_rss(ist_now):
             if "MARKET" not in combined:
                 continue
 
-            # Extract Quantity and Value from NSE RSS description fields
             qty_match = re.search(r"NO\.?\s*OF\s*SECURITIES\s*[:\-]\s*([\d,\.]+)", combined)
             val_match = re.search(r"VALUE\s*(?:OF\s*SECURITY)?\s*[:\-]\s*([\d,\.]+)", combined)
             person_match = re.search(r"(?:ACQUIRER|NAME\s*OF\s*PERSON)\s*[:\-]\s*([^|<\n]+)", f"{title} | {desc}", re.IGNORECASE)
@@ -76,7 +77,6 @@ def get_nse_insider_rss(ist_now):
             qty = float(qty_match.group(1).replace(",", "")) if qty_match else 0.0
             val = float(val_match.group(1).replace(",", "")) if val_match else 0.0
 
-            # Include if value meets threshold, or if value isn't parsed cleanly in XML
             if val >= MIN_VALUE_INR or (val == 0 and qty > 0):
                 deals.append({
                     "exchange": "NSE",
@@ -97,8 +97,8 @@ def get_bse_insider(ist_now):
     bse_headers = {
         "User-Agent": HEADERS["User-Agent"],
         "Accept": "application/json, text/plain, */*",
-        "Origin": "https://www.bseindia.com",
-        "Referer": "https://bseindia.com",
+        "Origin": "https://" + ".".join(["www", "bseindia", "com"]),
+        "Referer": "https://" + ".".join(["www", "bseindia", "com"]) + "/",
     }
     try:
         r = requests.get(
