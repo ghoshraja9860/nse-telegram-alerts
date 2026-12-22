@@ -24,6 +24,7 @@ HEADERS = {
     "Accept": "*/*",
 }
 
+
 def fmt_inr(num):
     s = str(int(round(num)))
     if len(s) <= 3:
@@ -36,21 +37,13 @@ def fmt_inr(num):
         parts.append(rest)
     return ",".join(reversed(parts)) + "," + last3
 
-def extract_tag_value(root, keywords):
-    """Find first non-empty leaf tag whose local name matches any keyword."""
-    for elem in root.iter():
-        tag = elem.tag.split("}")[-1].lower()
-        text = (elem.text or "").strip()
-        if text and any(k in tag for k in keywords):
-            return text
-    return ""
 
 def get_nse_insider_deals(ist_now):
     deals = []
     today_str = ist_now.strftime("%d-%b-%Y").upper()  # e.g., 22-DEC-2026
     try:
         r = requests.get(NSE_RSS, headers=HEADERS, timeout=20)
-        print(f"NSE RSS status: {r.status_code}, items fetched")
+        print(f"NSE RSS status: {r.status_code}, bytes: {len(r.content)}")
         if r.status_code != 200:
             return deals
 
@@ -58,12 +51,10 @@ def get_nse_insider_deals(ist_now):
         root = ET.fromstring(clean_xml)
         items = root.findall(".//item")
 
-        today_items = []
-        for item in items:
-            pub_date = (item.findtext("pubDate") or "").upper()
-            if today_str in pub_date:
-                today_items.append(item)
-
+        today_items = [
+            item for item in items
+            if today_str in (item.findtext("pubDate") or "").upper()
+        ]
         print(f"NSE disclosures filed today ({today_str}): {len(today_items)}")
 
         for item in today_items:
@@ -71,12 +62,10 @@ def get_nse_insider_deals(ist_now):
             parts = desc.split("|")
             symbol = parts[0].strip().upper() if parts else "UNKNOWN"
 
-            # Find the WebXMLFile_*.xml filename in the pipe-separated description
             xml_file = next((p.strip() for p in parts if p.strip().endswith(".xml")), "")
             if not xml_file:
                 continue
 
-            # NSE stores insider XBRL XMLs under /corporate/xbrl/
             xml_url = f"{NSE_ARCHIVE}/corporate/xbrl/{xml_file}"
             xr = requests.get(xml_url, headers=HEADERS, timeout=15)
             if xr.status_code != 200:
@@ -86,7 +75,6 @@ def get_nse_insider_deals(ist_now):
             xclean = re.sub(r"&(?!amp;|lt;|gt;|apos;|quot;|#\d+;)", "&amp;", xr.text)
             xroot = ET.fromstring(xclean)
 
-            # Parse XBRL fields (supports multiple transactions inside one filing)
             tx_types = [
                 (e.text or "").strip().upper()
                 for e in xroot.iter()
@@ -122,6 +110,8 @@ def get_nse_insider_deals(ist_now):
                 if "categoryofperson" in e.tag.split("}")[-1].lower() and (e.text or "").strip()
             ]
 
+            print(f"  {symbol}: tx={tx_types[:2]} | mode={acq_modes[:2]} | vals={vals[:2]}")
+
             for idx in range(max(len(tx_types), len(vals), 1)):
                 tx = tx_types[idx] if idx < len(tx_types) else (tx_types[0] if tx_types else "")
                 mode = acq_modes[idx] if idx < len(acq_modes) else (acq_modes[0] if acq_modes else "")
@@ -151,6 +141,7 @@ def get_nse_insider_deals(ist_now):
     except Exception as e:
         print(f"NSE Insider warning: {e}")
     return deals
+
 
 def get_bse_insider_deals(ist_now):
     deals = []
@@ -210,6 +201,7 @@ def get_bse_insider_deals(ist_now):
         print(f"BSE Insider warning: {e}")
     return deals
 
+
 def format_message(deals, ist_now):
     lines = [f"🟢 <b>Insider Market Buys (&ge;₹{fmt_inr(MIN_VALUE_INR)} | {ist_now.strftime('%d %b %Y')})</b>\n"]
     for i, d in enumerate(deals, 1):
@@ -223,6 +215,7 @@ def format_message(deals, ist_now):
         )
     return "\n\n".join(lines)
 
+
 def send_telegram(msg):
     for cid in CHAT_IDS:
         if not cid or cid.startswith("YOUR_"):
@@ -231,5 +224,18 @@ def send_telegram(msg):
         if not r.ok:
             print(f"Telegram Error for {cid}: {r.text}")
 
-if __name__ == "__main__":
+
+def main():
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    all_deals = get_nse_insider_deals(ist_now) + get_bse_insider_deals(ist_now)
+    all_deals.sort(key=lambda x: x["val"], reverse=True)
+
+    if all_deals:
+        send_telegram(format_message(all_deals, ist_now))
+        print(f"Sent {len(all_deals)} insider market buy deals.")
+    else:
+        print("No matching insider market buy deals found today.")
+
+
+if __name__ == "__main__":
+    main()
