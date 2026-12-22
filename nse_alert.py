@@ -5,7 +5,13 @@ from datetime import datetime, timezone, timedelta
 import requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
-CHAT_ID = os.environ.get("CHAT_ID")
+EXTRA_CHAT_ID = "-1005890606242"
+
+# Includes existing CHAT_ID (or comma-separated CHAT_IDS) plus the new group -1005890606242
+RAW_CHATS = os.environ.get("CHAT_IDS", os.environ.get("CHAT_ID", ""))
+CHAT_IDS = list(dict.fromkeys(
+    [c.strip() for c in RAW_CHATS.split(",") if c.strip()] + [EXTRA_CHAT_ID]
+))
 
 NSE_HOME = "https://" + ".".join(["www", "nseindia", "com"])
 NSE_BULK = "https://" + ".".join(["nsearchives", "nseindia", "com"]) + "/content/equities/bulk.csv"
@@ -126,10 +132,20 @@ def fmt_line(i, d):
     return f"{i}. {emoji} <b>{sym}</b> ({verb}) <code>{fmt_inr(d['qty'])}{price_txt}</code> — <code>{cli}</code>"
 
 def send_tg(msg):
-    r = requests.post(TG_URL, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=15)
-    if not r.ok:
-        print(f"Telegram Error: {r.text}")
-    r.raise_for_status()
+    errors = []
+    for cid in CHAT_IDS:
+        r = requests.post(
+            TG_URL,
+            json={"chat_id": cid, "text": msg, "parse_mode": "HTML"},
+            timeout=15,
+        )
+        if not r.ok:
+            print(f"Telegram Error ({cid}): {r.text}")
+            errors.append((cid, r.status_code))
+        else:
+            print(f"Sent to {cid}")
+    if errors:
+        raise RuntimeError(f"Failed sending to: {errors}")
 
 ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
 today_str = ist_now.strftime("%d-%b-%Y").upper()
@@ -141,4 +157,4 @@ if bulk_block:
     send_tg(f"📊 <b>Bulk/Block Deals (&gt;₹15k Cr | {ist_now.strftime('%d %b %Y')})</b>\n" + "\n".join(fmt_line(i, d) for i, d in enumerate(bulk_block, 1)))
 if insider:
     send_tg(f"🏛 <b>Insider Deals ({ist_now.strftime('%d %b %Y')})</b>\n" + "\n".join(fmt_line(i, d) for i, d in enumerate(insider, 1)))
-print(f"Done! Sent {len(bulk_block)} Bulk/Block and {len(insider)} Insider deals.")
+print(f"Done! Sent {len(bulk_block)} Bulk/Block and {len(insider)} Insider deals to {CHAT_IDS}.")
