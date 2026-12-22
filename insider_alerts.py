@@ -16,13 +16,12 @@ MIN_MCAP_CR = 15000           # Minimum Market Cap in Crores (15000 = ₹15,000 
 
 NSE_ARCHIVE = "https://" + ".".join(["nsearchives", "nseindia", "com"])
 NSE_RSS = f"{NSE_ARCHIVE}/content/RSS/InsiderTrading.xml"
-YF_CHART = "https://" + ".".join(["query1", "finance", "yahoo", "com"]) + "/v8/finance/chart"
-YF_SUMMARY = "https://" + ".".join(["query2", "finance", "yahoo", "com"]) + "/v10/finance/quoteSummary"
+SCREENER_BASE = "https://" + ".".join(["www", "screener", "in"]) + "/company"
 TG_URL = "https://" + ".".join(["api", "telegram", "org"]) + f"/bot{BOT_TOKEN}/sendMessage"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept": "*/*",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
 
@@ -48,37 +47,22 @@ def fmt_short_inr(num):
 
 
 def get_market_cap_cr(symbol, session, cache):
-    """Fetch Market Cap in ₹ Crores for an NSE symbol via Yahoo Finance."""
+    """Fetch Market Cap in ₹ Crores for an NSE symbol via Screener.in."""
     if symbol in cache:
         return cache[symbol]
 
-    ticker = f"{symbol}.NS"
     mcap_cr = None
     try:
-        # Try v10 quoteSummary price module first
-        r = session.get(
-            f"{YF_SUMMARY}/{ticker}",
-            params={"modules": "price"},
-            timeout=10,
-        )
+        r = session.get(f"{SCREENER_BASE}/{symbol}/", timeout=12)
         if r.status_code == 200:
-            res = r.json().get("quoteSummary", {}).get("result") or []
-            if res:
-                raw_mcap = res[0].get("price", {}).get("marketCap", {}).get("raw")
-                if raw_mcap:
-                    mcap_cr = float(raw_mcap) / 1e7
-
-        # Fallback: Yahoo v7 quote endpoint if v10 needs crumb
-        if mcap_cr is None:
-            r2 = session.get(
-                "https://" + ".".join(["query1", "finance", "yahoo", "com"]) + "/v7/finance/quote",
-                params={"symbols": ticker},
-                timeout=10,
+            # Match: Market Cap ... <span class="number">2,45,123</span> ... Cr.
+            m = re.search(
+                r"Market Cap.*?<span[^>]*class=[\"']number[\"'][^>]*>\s*([\d,\.]+)\s*</span>",
+                r.text,
+                re.IGNORECASE | re.DOTALL,
             )
-            if r2.status_code == 200:
-                qres = r2.json().get("quoteResponse", {}).get("result") or []
-                if qres and qres[0].get("marketCap"):
-                    mcap_cr = float(qres[0]["marketCap"]) / 1e7
+            if m:
+                mcap_cr = float(m.group(1).replace(",", ""))
     except Exception as e:
         print(f"  Market cap lookup warning for {symbol}: {e}")
 
@@ -92,8 +76,8 @@ def get_nse_insider_deals(ist_now):
     mcap_cache = {}
     today_str = ist_now.strftime("%d-%b-%Y").upper()  # e.g., 22-DEC-2026
 
-    yf_session = requests.Session()
-    yf_session.headers.update(HEADERS)
+    web_session = requests.Session()
+    web_session.headers.update(HEADERS)
 
     try:
         r = requests.get(NSE_RSS, headers=HEADERS, timeout=20)
@@ -178,7 +162,7 @@ def get_nse_insider_deals(ist_now):
                         continue
                     seen.add(dedup_key)
 
-                    mcap_cr = get_market_cap_cr(symbol, yf_session, mcap_cache)
+                    mcap_cr = get_market_cap_cr(symbol, web_session, mcap_cache)
                     print(f"  Checked {symbol}: val=₹{fmt_inr(v)} | MCap={f'₹{int(round(mcap_cr)):,} Cr' if mcap_cr else 'N/A'}")
 
                     if mcap_cr is not None and mcap_cr >= MIN_MCAP_CR:
@@ -237,4 +221,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
