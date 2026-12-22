@@ -11,12 +11,13 @@ CHAT_IDS = [
     os.environ.get("CHAT_ID", "YOUR_CHAT_ID"),
     # "-1009876543210",  # Optional: Add more channel/group IDs here
 ]
-MIN_VALUE_INR = 400000  # Minimum deal value in ₹ (400000 = ₹4 Lakhs)
+MIN_VALUE_INR = 400000        # Minimum deal value in ₹ (400000 = ₹4 Lakhs)
+MIN_MCAP_CR = 15000           # Minimum Market Cap in Crores (15000 = ₹15,000 Cr)
 
 NSE_ARCHIVE = "https://" + ".".join(["nsearchives", "nseindia", "com"])
 NSE_RSS = f"{NSE_ARCHIVE}/content/RSS/InsiderTrading.xml"
-BSE_HOME = "https://" + ".".join(["www", "bseindia", "com"])
-BSE_PIT = "https://" + ".".join(["api", "bseindia", "com"]) + "/BseIndiaAPI/api/InsiderTrading/w"
+YF_CHART = "https://" + ".".join(["query1", "finance", "yahoo", "com"]) + "/v8/finance/chart"
+YF_SUMMARY = "https://" + ".".join(["query2", "finance", "yahoo", "com"]) + "/v10/finance/quoteSummary"
 TG_URL = "https://" + ".".join(["api", "telegram", "org"]) + f"/bot{BOT_TOKEN}/sendMessage"
 
 HEADERS = {
@@ -38,12 +39,64 @@ def fmt_inr(num):
     return ",".join(reversed(parts)) + "," + last3
 
 
+def fmt_short_inr(num):
+    if num >= 10000000:
+        return f"₹{num / 10000000:.2f} Cr"
+    if num >= 100000:
+        return f"₹{num / 100000:.2f} L"
+    return f"₹{fmt_inr(num)}"
+
+
+def get_market_cap_cr(symbol, session, cache):
+    """Fetch Market Cap in ₹ Crores for an NSE symbol via Yahoo Finance."""
+    if symbol in cache:
+        return cache[symbol]
+
+    ticker = f"{symbol}.NS"
+    mcap_cr = None
+    try:
+        # Try v10 quoteSummary price module first
+        r = session.get(
+            f"{YF_SUMMARY}/{ticker}",
+            params={"modules": "price"},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            res = r.json().get("quoteSummary", {}).get("result") or []
+            if res:
+                raw_mcap = res[0].get("price", {}).get("marketCap", {}).get("raw")
+                if raw_mcap:
+                    mcap_cr = float(raw_mcap) / 1e7
+
+        # Fallback: Yahoo v7 quote endpoint if v10 needs crumb
+        if mcap_cr is None:
+            r2 = session.get(
+                "https://" + ".".join(["query1", "finance", "yahoo", "com"]) + "/v7/finance/quote",
+                params={"symbols": ticker},
+                timeout=10,
+            )
+            if r2.status_code == 200:
+                qres = r2.json().get("quoteResponse", {}).get("result") or []
+                if qres and qres[0].get("marketCap"):
+                    mcap_cr = float(qres[0]["marketCap"]) / 1e7
+    except Exception as e:
+        print(f"  Market cap lookup warning for {symbol}: {e}")
+
+    cache[symbol] = mcap_cr
+    return mcap_cr
+
+
 def get_nse_insider_deals(ist_now):
     deals = []
+    seen = set()
+    mcap_cache = {}
     today_str = ist_now.strftime("%d-%b-%Y").upper()  # e.g., 22-DEC-2026
+
+    yf_session = requests.Session()
+    yf_session.headers.update(HEADERS)
+
     try:
         r = requests.get(NSE_RSS, headers=HEADERS, timeout=20)
-        print(f"NSE RSS status: {r.status_code}, bytes: {len(r.content)}")
         if r.status_code != 200:
             return deals
 
@@ -55,7 +108,6 @@ def get_nse_insider_deals(ist_now):
             item for item in items
             if today_str in (item.findtext("pubDate") or "").upper()
         ]
-        print(f"NSE disclosures filed today ({today_str}): {len(today_items)}")
 
         for item in today_items:
             desc = (item.findtext("description") or "").strip()
@@ -69,7 +121,6 @@ def get_nse_insider_deals(ist_now):
             xml_url = f"{NSE_ARCHIVE}/corporate/xbrl/{xml_file}"
             xr = requests.get(xml_url, headers=HEADERS, timeout=15)
             if xr.status_code != 200:
-                print(f"  Skipping {symbol} ({xml_file}): HTTP {xr.status_code}")
                 continue
 
             xclean = re.sub(r"&(?!amp;|lt;|gt;|apos;|quot;|#\d+;)", "&amp;", xr.text)
@@ -104,13 +155,6 @@ def get_nse_insider_deals(ist_now):
                 if ("nameofacquirer" in e.tag.split("}")[-1].lower() or "nameoftheperson" in e.tag.split("}")[-1].lower())
                 and (e.text or "").strip()
             ]
-            categories = [
-                (e.text or "").strip()
-                for e in xroot.iter()
-                if "categoryofperson" in e.tag.split("}")[-1].lower() and (e.text or "").strip()
-            ]
-
-            print(f"  {symbol}: tx={tx_types[:2]} | mode={acq_modes[:2]} | vals={vals[:2]}")
 
             for idx in range(max(len(tx_types), len(vals), 1)):
                 tx = tx_types[idx] if idx < len(tx_types) else (tx_types[0] if tx_types else "")
@@ -128,114 +172,69 @@ def get_nse_insider_deals(ist_now):
 
                 if v >= MIN_VALUE_INR and q > 0:
                     person = persons[idx] if idx < len(persons) else (persons[0] if persons else "Promoter / Insider")
-                    cat = categories[idx] if idx < len(categories) else (categories[0] if categories else "")
-                    deals.append({
-                        "exchange": "NSE",
-                        "symbol": symbol,
-                        "person": person,
-                        "category": cat,
-                        "qty": q,
-                        "val": v,
-                        "price": round(v / q, 2),
-                    })
+
+                    dedup_key = (symbol, person.upper(), int(round(q)), int(round(v)))
+                    if dedup_key in seen:
+                        continue
+                    seen.add(dedup_key)
+
+                    mcap_cr = get_market_cap_cr(symbol, yf_session, mcap_cache)
+                    print(f"  Checked {symbol}: val=₹{fmt_inr(v)} | MCap={f'₹{int(round(mcap_cr)):,} Cr' if mcap_cr else 'N/A'}")
+
+                    if mcap_cr is not None and mcap_cr >= MIN_MCAP_CR:
+                        deals.append({
+                            "symbol": symbol,
+                            "person": person,
+                            "val": v,
+                            "mcap_cr": mcap_cr,
+                        })
     except Exception as e:
         print(f"NSE Insider warning: {e}")
     return deals
 
 
-def get_bse_insider_deals(ist_now):
-    deals = []
-    date_str = ist_now.strftime("%Y%m%d")
-    try:
-        s = requests.Session()
-        s.headers.update({
-            "User-Agent": HEADERS["User-Agent"],
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Origin": BSE_HOME,
-            "Referer": f"{BSE_HOME}/corporates/Insider_Trading_new.aspx",
-        })
-        s.get(f"{BSE_HOME}/corporates/Insider_Trading_new.aspx", timeout=15)
-        r = s.get(
-            BSE_PIT,
-            params={"scripcode": "", "fromdate": date_str, "todate": date_str, "segment": "Equity"},
-            timeout=20,
-        )
-        print(f"BSE API status: {r.status_code}")
-        if r.status_code == 200:
-            data = r.json()
-            rows = data if isinstance(data, list) else data.get("Table", [])
-            print(f"BSE disclosures today: {len(rows)}")
-            for item in rows:
-                tx_type = str(item.get("MODE", item.get("TransactionType", ""))).upper()
-                acq_mode = str(item.get("ACQ_MODE", item.get("ModeOfAcquisition", ""))).upper()
-                if "BUY" not in tx_type and "ACQUISITION" not in tx_type:
-                    continue
-                if acq_mode and "MARKET" not in acq_mode:
-                    continue
+def send_telegram_deals(deals, ist_now):
+    chunk_size = 25
+    total_chunks = (len(deals) + chunk_size - 1) // chunk_size
 
-                comp = (
-                    str(item.get("COMP_NAME", item.get("Company", "")))
-                    .replace("LIMITED", "")
-                    .replace("Limited", "")
-                    .replace("LTD.", "")
-                    .replace("-$", "")
-                    .strip()
-                )
-                try:
-                    qty = float(str(item.get("NO_OF_SEC", item.get("Quantity", "0"))).replace(",", ""))
-                    val = float(str(item.get("VALUE", item.get("Value", "0"))).replace(",", ""))
-                    if qty > 0 and val >= MIN_VALUE_INR:
-                        deals.append({
-                            "exchange": "BSE",
-                            "symbol": comp,
-                            "person": str(item.get("ACQ_NAME", item.get("PersonName", ""))).strip(),
-                            "category": str(item.get("CATEGORY", item.get("PersonCategory", ""))).strip(),
-                            "qty": qty,
-                            "val": val,
-                            "price": round(val / qty, 2),
-                        })
-                except ValueError:
-                    continue
-    except Exception as e:
-        print(f"BSE Insider warning: {e}")
-    return deals
+    for chunk_idx in range(total_chunks):
+        batch = deals[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
+        part_label = f" ({chunk_idx + 1}/{total_chunks})" if total_chunks > 1 else ""
+        lines = [
+            f"🟢 <b>Insider Market Buys (MCap &ge;₹{MIN_MCAP_CR:,} Cr | {ist_now.strftime('%d %b %Y')}){part_label}</b>\n"
+        ]
+        for offset, d in enumerate(batch, 1):
+            rank = chunk_idx * chunk_size + offset
+            sym = html.escape(d["symbol"])
+            person = html.escape(d["person"])
+            mcap_str = f"₹{int(round(d['mcap_cr'])):,} Cr"
+            lines.append(
+                f"{rank}. <b>{sym}</b> (MCap: {mcap_str}) — <code>{fmt_short_inr(d['val'])}</code> (₹{fmt_inr(d['val'])})\n"
+                f"    👤 {person}"
+            )
 
-
-def format_message(deals, ist_now):
-    lines = [f"🟢 <b>Insider Market Buys (&ge;₹{fmt_inr(MIN_VALUE_INR)} | {ist_now.strftime('%d %b %Y')})</b>\n"]
-    for i, d in enumerate(deals, 1):
-        sym = html.escape(d["symbol"])
-        person = html.escape(d["person"])
-        cat = f" ({html.escape(d['category'])})" if d["category"] else ""
-        lines.append(
-            f"{i}. <b>{sym}</b> [{d['exchange']}]\n"
-            f"   • Value: <code>₹{fmt_inr(d['val'])}</code> ({fmt_inr(d['qty'])} @ ₹{d['price']})\n"
-            f"   • Person: <code>{person}</code>{cat}"
-        )
-    return "\n\n".join(lines)
-
-
-def send_telegram(msg):
-    for cid in CHAT_IDS:
-        if not cid or cid.startswith("YOUR_"):
-            continue
-        r = requests.post(TG_URL, json={"chat_id": cid, "text": msg, "parse_mode": "HTML"}, timeout=15)
-        if not r.ok:
-            print(f"Telegram Error for {cid}: {r.text}")
+        msg = "\n\n".join(lines)
+        for cid in CHAT_IDS:
+            if not cid or cid.startswith("YOUR_"):
+                continue
+            r = requests.post(TG_URL, json={"chat_id": cid, "text": msg, "parse_mode": "HTML"}, timeout=15)
+            if not r.ok:
+                print(f"Telegram Error for {cid}: {r.text}")
 
 
 def main():
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-    all_deals = get_nse_insider_deals(ist_now) + get_bse_insider_deals(ist_now)
+    all_deals = get_nse_insider_deals(ist_now)
+    # Sort strictly from highest rupee value to lowest
     all_deals.sort(key=lambda x: x["val"], reverse=True)
 
     if all_deals:
-        send_telegram(format_message(all_deals, ist_now))
-        print(f"Sent {len(all_deals)} insider market buy deals.")
+        send_telegram_deals(all_deals, ist_now)
+        print(f"Sent {len(all_deals)} insider market buy deals (MCap >= ₹{MIN_MCAP_CR:,} Cr).")
     else:
-        print("No matching insider market buy deals found today.")
+        print(f"No matching insider market buy deals (MCap >= ₹{MIN_MCAP_CR:,} Cr) found today.")
 
 
 if __name__ == "__main__":
     main()
+
