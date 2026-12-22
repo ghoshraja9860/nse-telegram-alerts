@@ -13,6 +13,7 @@ CHAT_IDS = [
 ]
 MIN_VALUE_INR = 400000        # Minimum deal value in ₹ (400000 = ₹4 Lakhs)
 MIN_MCAP_CR = 15000           # Minimum Market Cap in Crores (15000 = ₹15,000 Cr)
+EXCLUDE_ESOP_TRUSTS = True    # Set to False if you want Employee Welfare / ESOP trusts included
 
 NSE_ARCHIVE = "https://" + ".".join(["nsearchives", "nseindia", "com"])
 NSE_RSS = f"{NSE_ARCHIVE}/content/RSS/InsiderTrading.xml"
@@ -65,8 +66,13 @@ def get_market_cap_cr(symbol, session, cache):
     cache[symbol] = mcap_cr
     return mcap_cr
 
+def is_esop_trust(person_name):
+    upper_name = re.sub(r"\s+", " ", person_name).upper()
+    return any(kw in upper_name for kw in ["WELFARE TRUST", "EMPLOYEE WELFARE", "ESOP", "EMPLOYEE BENEFIT TRUST"])
+
 def get_nse_insider_deals(ist_now):
-    deals = []
+    buys = []
+    sells = []
     seen = set()
     mcap_cache = {}
     today_str = ist_now.strftime("%d-%b-%Y").upper()  # e.g., 22-DEC-2026
@@ -77,7 +83,7 @@ def get_nse_insider_deals(ist_now):
     try:
         r = requests.get(NSE_RSS, headers=HEADERS, timeout=20)
         if r.status_code != 200:
-            return deals
+            return buys, sells
 
         clean_xml = re.sub(r"&(?!amp;|lt;|gt;|apos;|quot;|#\d+;)", "&amp;", r.text)
         root = ET.fromstring(clean_xml)
@@ -119,13 +125,21 @@ def get_nse_insider_deals(ist_now):
             qtys = [
                 (e.text or "").strip()
                 for e in xroot.iter()
-                if ("numberofsecuritiesacquired" in e.tag.split("}")[-1].lower() or "securitiesacquired" in e.tag.split("}")[-1].lower())
+                if (
+                    "numberofsecuritiesacquired" in e.tag.split("}")[-1].lower()
+                    or "numberofsecuritiesdisposed" in e.tag.split("}")[-1].lower()
+                    or "securitiesacquired" in e.tag.split("}")[-1].lower()
+                )
                 and (e.text or "").strip()
             ]
             vals = [
                 (e.text or "").strip()
                 for e in xroot.iter()
-                if ("valueofsecuritiesacquired" in e.tag.split("}")[-1].lower() or "valueofsecurity" in e.tag.split("}")[-1].lower())
+                if (
+                    "valueofsecuritiesacquired" in e.tag.split("}")[-1].lower()
+                    or "valueofsecuritiesdisposed" in e.tag.split("}")[-1].lower()
+                    or "valueofsecurity" in e.tag.split("}")[-1].lower()
+                )
                 and (e.text or "").strip()
             ]
             persons = [
@@ -138,9 +152,14 @@ def get_nse_insider_deals(ist_now):
             for idx in range(max(len(tx_types), len(vals), 1)):
                 tx = tx_types[idx] if idx < len(tx_types) else (tx_types[0] if tx_types else "")
                 mode = acq_modes[idx] if idx < len(acq_modes) else (acq_modes[0] if acq_modes else "")
-                if "BUY" not in tx and "ACQUISITION" not in tx:
-                    continue
+
+                # Keep only Open Market transactions
                 if "MARKET" not in mode:
+                    continue
+
+                is_buy = ("BUY" in tx or "ACQUISITION" in tx)
+                is_sell = ("SELL" in tx or "DISPOSAL" in tx)
+                if not is_buy and not is_sell:
                     continue
 
                 try:
@@ -150,28 +169,41 @@ def get_nse_insider_deals(ist_now):
                     continue
 
                 if v >= MIN_VALUE_INR and q > 0:
-                    person = persons[idx] if idx < len(persons) else (persons[0] if persons else "Promoter / Insider")
+                    raw_person = persons[idx] if idx < len(persons) else (persons[0] if persons else "Promoter / Insider")
+                    person = re.sub(r"\s+", " ", raw_person).strip()
 
-                    dedup_key = (symbol, person.upper(), int(round(q)), int(round(v)))
+                    if EXCLUDE_ESOP_TRUSTS and is_esop_trust(person):
+                        continue
+
+                    side = "BUY" if is_buy else "SELL"
+                    dedup_key = (side, symbol, person.upper(), int(round(q)), int(round(v)))
                     if dedup_key in seen:
                         continue
                     seen.add(dedup_key)
 
                     mcap_cr = get_market_cap_cr(symbol, web_session, mcap_cache)
-                    print(f"  Checked {symbol}: val=₹{fmt_inr(v)} | MCap={f'₹{int(round(mcap_cr)):,} Cr' if mcap_cr else 'N/A'}")
+                    print(f"  [{side}] {symbol}: val=₹{fmt_inr(v)} | MCap={f'₹{int(round(mcap_cr)):,} Cr' if mcap_cr else 'N/A'}")
 
                     if mcap_cr is not None and mcap_cr >= MIN_MCAP_CR:
-                        deals.append({
+                        record = {
                             "symbol": symbol,
                             "person": person,
                             "val": v,
                             "mcap_cr": mcap_cr,
-                        })
+                        }
+                        if is_buy:
+                            buys.append(record)
+                        else:
+                            sells.append(record)
     except Exception as e:
         print(f"NSE Insider warning: {e}")
-    return deals
 
-def send_telegram_deals(deals, ist_now):
+    return buys, sells
+
+def send_section(deals, title_prefix, ist_now):
+    if not deals:
+        return
+    deals.sort(key=lambda x: x["val"], reverse=True)
     chunk_size = 25
     total_chunks = (len(deals) + chunk_size - 1) // chunk_size
 
@@ -179,7 +211,7 @@ def send_telegram_deals(deals, ist_now):
         batch = deals[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
         part_label = f" ({chunk_idx + 1}/{total_chunks})" if total_chunks > 1 else ""
         lines = [
-            f"🟢 <b>Insider Market Buys (MCap &ge;₹{MIN_MCAP_CR:,} Cr | {ist_now.strftime('%d %b %Y')}){part_label}</b>\n"
+            f"{title_prefix} (MCap &ge;₹{MIN_MCAP_CR:,} Cr | {ist_now.strftime('%d %b %Y')}){part_label}</b>\n"
         ]
         for offset, d in enumerate(batch, 1):
             rank = chunk_idx * chunk_size + offset
@@ -201,15 +233,17 @@ def send_telegram_deals(deals, ist_now):
 
 def main():
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-    all_deals = get_nse_insider_deals(ist_now)
-    # Sort strictly from highest rupee value to lowest
-    all_deals.sort(key=lambda x: x["val"], reverse=True)
+    buys, sells = get_nse_insider_deals(ist_now)
 
-    if all_deals:
-        send_telegram_deals(all_deals, ist_now)
-        print(f"Sent {len(all_deals)} insider market buy deals (MCap >= ₹{MIN_MCAP_CR:,} Cr).")
+    if buys:
+        send_section(buys, "🟢 <b>Insider Market Buys", ist_now)
+    if sells:
+        send_section(sells, "🔴 <b>Insider Market Sells", ist_now)
+
+    if buys or sells:
+        print(f"Sent {len(buys)} Market Buys and {len(sells)} Market Sells.")
     else:
-        print(f"No matching insider market buy deals (MCap >= ₹{MIN_MCAP_CR:,} Cr) found today.")
+        print(f"No matching insider market buys/sells (MCap >= ₹{MIN_MCAP_CR:,} Cr) found today.")
 
 if __name__ == "__main__":
     main()
