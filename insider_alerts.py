@@ -9,7 +9,7 @@ import requests
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
 CHAT_IDS = [
     os.environ.get("CHAT_ID", "YOUR_CHAT_ID"),
-    # "-1009876543210",  # Optional: Add more channel/group IDs here
+    "-1005890606242",
 ]
 MIN_VALUE_INR = 400000        # Minimum deal value in ₹ (400000 = ₹4 Lakhs)
 MIN_MCAP_CR = 15000           # Minimum Market Cap in Crores (15000 = ₹15,000 Cr)
@@ -24,7 +24,6 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
-
 def fmt_inr(num):
     s = str(int(round(num)))
     if len(s) <= 3:
@@ -37,14 +36,12 @@ def fmt_inr(num):
         parts.append(rest)
     return ",".join(reversed(parts)) + "," + last3
 
-
 def fmt_short_inr(num):
     if num >= 10000000:
         return f"₹{num / 10000000:.2f} Cr"
     if num >= 100000:
         return f"₹{num / 100000:.2f} L"
     return f"₹{fmt_inr(num)}"
-
 
 def get_market_cap_cr(symbol, session, cache):
     """Fetch Market Cap in ₹ Crores for an NSE symbol via Screener.in."""
@@ -55,7 +52,6 @@ def get_market_cap_cr(symbol, session, cache):
     try:
         r = session.get(f"{SCREENER_BASE}/{symbol}/", timeout=12)
         if r.status_code == 200:
-            # Match: Market Cap ... <span class="number">2,45,123</span> ... Cr.
             m = re.search(
                 r"Market Cap.*?<span[^>]*class=[\"']number[\"'][^>]*>\s*([\d,\.]+)\s*</span>",
                 r.text,
@@ -68,7 +64,6 @@ def get_market_cap_cr(symbol, session, cache):
 
     cache[symbol] = mcap_cr
     return mcap_cr
-
 
 def get_nse_insider_deals(ist_now):
     deals = []
@@ -176,7 +171,6 @@ def get_nse_insider_deals(ist_now):
         print(f"NSE Insider warning: {e}")
     return deals
 
-
 def send_telegram_deals(deals, ist_now):
     chunk_size = 25
     total_chunks = (len(deals) + chunk_size - 1) // chunk_size
@@ -205,7 +199,6 @@ def send_telegram_deals(deals, ist_now):
             if not r.ok:
                 print(f"Telegram Error for {cid}: {r.text}")
 
-
 def main():
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     all_deals = get_nse_insider_deals(ist_now)
@@ -217,7 +210,6 @@ def main():
         print(f"Sent {len(all_deals)} insider market buy deals (MCap >= ₹{MIN_MCAP_CR:,} Cr).")
     else:
         print(f"No matching insider market buy deals (MCap >= ₹{MIN_MCAP_CR:,} Cr) found today.")
-
 
 if __name__ == "__main__":
     main()
