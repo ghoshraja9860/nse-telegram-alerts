@@ -13,7 +13,7 @@ CHAT_IDS = [
 ]
 MIN_VALUE_INR = 400000        # Minimum deal value in ₹ (400000 = ₹4 Lakhs)
 MIN_MCAP_CR = 15000           # Minimum Market Cap in Crores (15000 = ₹15,000 Cr)
-EXCLUDE_ESOP_TRUSTS = True    # Set to False if you want Employee Welfare / ESOP trusts included
+EXCLUDE_ESOP_TRUSTS = False   # False = show all buys & tag ESOP trusts; True = hide ESOP trusts
 
 NSE_ARCHIVE = "https://" + ".".join(["nsearchives", "nseindia", "com"])
 NSE_RSS = f"{NSE_ARCHIVE}/content/RSS/InsiderTrading.xml"
@@ -171,8 +171,9 @@ def get_nse_insider_deals(ist_now):
                 if v >= MIN_VALUE_INR and q > 0:
                     raw_person = persons[idx] if idx < len(persons) else (persons[0] if persons else "Promoter / Insider")
                     person = re.sub(r"\s+", " ", raw_person).strip()
+                    esop_flag = is_esop_trust(person)
 
-                    if EXCLUDE_ESOP_TRUSTS and is_esop_trust(person):
+                    if EXCLUDE_ESOP_TRUSTS and esop_flag:
                         continue
 
                     side = "BUY" if is_buy else "SELL"
@@ -190,6 +191,7 @@ def get_nse_insider_deals(ist_now):
                             "person": person,
                             "val": v,
                             "mcap_cr": mcap_cr,
+                            "is_esop": esop_flag,
                         }
                         if is_buy:
                             buys.append(record)
@@ -217,10 +219,11 @@ def send_section(deals, title_prefix, ist_now):
             rank = chunk_idx * chunk_size + offset
             sym = html.escape(d["symbol"])
             person = html.escape(d["person"])
+            tag = " <code>[ESOP Trust]</code>" if d.get("is_esop") else ""
             mcap_str = f"₹{int(round(d['mcap_cr'])):,} Cr"
             lines.append(
                 f"{rank}. <b>{sym}</b> (MCap: {mcap_str}) — <code>{fmt_short_inr(d['val'])}</code> (₹{fmt_inr(d['val'])})\n"
-                f"    👤 {person}"
+                f"    👤 {person}{tag}"
             )
 
         msg = "\n\n".join(lines)
